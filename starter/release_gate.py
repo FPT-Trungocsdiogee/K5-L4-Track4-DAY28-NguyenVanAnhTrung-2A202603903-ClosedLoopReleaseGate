@@ -9,7 +9,8 @@ def stress_degradation_drop(success_0ms: float, success_200ms: float) -> float:
 
     Giá trị DƯƠNG nghĩa là hệ thống bị tụt hiệu năng dưới áp lực độ trễ (ví dụ 0.90 -> 0.58 => drop = +0.32).
     """
-    return float(success_200ms) - float(success_0ms)
+    # --- 1. Mức tụt = trước trừ sau (sửa B4) ---
+    return float(success_0ms) - float(success_200ms)  # dương nghĩa là hiệu năng bị tụt khi thêm trễ
 
 
 def evaluate_release_gate(evidence: dict, thresholds: dict) -> dict:
@@ -41,7 +42,29 @@ def evaluate_release_gate(evidence: dict, thresholds: dict) -> dict:
 
     Trả về `{"passed_all": bool, "rules": dict[str, bool], "failed_rules": list[str], "decision": str}`.
     """
-    raise NotImplementedError("TODO CP5: evaluate_release_gate")
+    # --- 1. Chấm sáu quy tắc ---
+    rules = {  # mỗi khoá là một quy tắc, True là đạt
+        "R1_replay_reproducible": bool(evidence["manifest_valid"] and evidence["replay_within_tol"]),  # tái lập được
+        "R2_realtime_latency": bool(evidence["frame_drop_rate"] <= thresholds["max_frame_drop_rate"]),  # ít rớt khung
+        "R3_slice_non_regression": bool(evidence["min_slice_delta"] >= -thresholds["max_slice_regression"] - 1e-12),  # không lát nào tụt quá ngưỡng (nới sai số số thực)
+        "R4_closed_loop_wilson": bool(evidence["closed_loop_wilson_low"] >= thresholds["min_wilson_low"]),  # cận dưới Wilson đủ cao
+        "R5_scenario_grid_safety": bool(evidence["reactive_grid_crash_rate"] <= thresholds["max_grid_crash_rate"]),  # lưới kịch bản an toàn
+        "R6_latency_robustness": bool(evidence["stress_200ms_success"] >= thresholds["min_stress_200ms_success"]),  # chịu được thêm 200 ms
+    }  # hết bảng quy tắc
+    # --- 2. Tổng hợp quy tắc trượt ---
+    failed = [name for name, ok in rules.items() if not ok]  # tên các quy tắc không đạt
+    passed_all = not failed  # đạt hết khi danh sách trượt rỗng
+    # --- 3. Điều kiện chặn khẩn cấp (xét trước) ---
+    severe_slice = evidence["min_slice_delta"] < thresholds["rollback_slice_delta"]  # lát cắt tụt nghiêm trọng
+    severe_crash = evidence["reactive_grid_crash_rate"] > thresholds["rollback_crash_rate"]  # va chạm quá nhiều
+    # --- 4. Ra quyết định ---
+    if severe_slice or severe_crash:  # chỉ cần một điều kiện nghiêm trọng
+        decision = "ROLLBACK"  # chặn khẩn cấp
+    elif passed_all:  # không nghiêm trọng và đạt cả sáu
+        decision = "PROMOTE"  # cho phát hành
+    else:  # còn lại
+        decision = "HOLD"  # giữ lại để bổ sung bằng chứng
+    return {"passed_all": passed_all, "rules": rules, "failed_rules": failed, "decision": decision}  # trả kết quả
 
 
 def choose_release_plan(candidate_reports: dict[str, dict]) -> dict:
@@ -60,7 +83,23 @@ def choose_release_plan(candidate_reports: dict[str, dict]) -> dict:
     Trả về dict:
         `{"selected_candidate": str, "action": str, "promoted_candidates": list[str], "blocked_candidates": list[str]}`.
     """
-    raise NotImplementedError("TODO CP5: choose_release_plan")
+    # --- 1. Phân nhóm ứng viên ---
+    promoted = [n for n, r in candidate_reports.items() if r["gate"]["decision"] == "PROMOTE"]  # đạt cổng
+    blocked = [n for n in candidate_reports if n not in promoted]  # bị chặn (HOLD hoặc ROLLBACK)
+    # --- 2. Chọn ứng viên tốt nhất hoặc giữ bản cũ ---
+    if promoted:  # có ít nhất một ứng viên đạt
+        best_low = max(candidate_reports[n]["closed_loop_wilson_low"] for n in promoted)  # cận dưới Wilson cao nhất
+        tied = [n for n in promoted if candidate_reports[n]["closed_loop_wilson_low"] >= best_low - 1e-12]  # nhóm hoà
+        selected, action = min(tied), "PROMOTE"  # hoà thì lấy tên đứng trước theo chữ cái
+    else:  # không ứng viên nào đạt
+        selected, action = "keep_v1", "HOLD_ALL"  # giữ bản đang chạy
+    # --- 3. Trả kết quả ---
+    return {  # gói kết quả
+        "selected_candidate": selected,  # phương án được chọn
+        "action": action,  # hành động
+        "promoted_candidates": promoted,  # danh sách đạt
+        "blocked_candidates": blocked,  # danh sách bị chặn
+    }  # hết dict kết quả
 
 
 def tune_safety_shield(tuning_scenarios: list[dict], run_episode_fn) -> dict:
@@ -90,7 +129,27 @@ def tune_safety_shield(tuning_scenarios: list[dict], run_episode_fn) -> dict:
     Trả về dict:
         `{"shield_ttc_s": float, "shield_brake": float, "tuning_collision_rate": float, "tuning_mean_score": float}`.
     """
-    raise NotImplementedError("TODO CP5: tune_safety_shield")
+    # --- 1. Không gian tìm kiếm (tăng dần để quy tắc hoà đúng) ---
+    ttc_grid = [0.8, 1.1, 1.4, 1.8, 2.4]  # ngưỡng TTC (giây)
+    brake_grid = [1.6, 2.0, 2.3]  # lực phanh khẩn (m/s²)
+    best = None  # cấu hình tốt nhất tìm được
+    # --- 2. Duyệt toàn bộ lưới ---
+    for ttc in ttc_grid:  # vòng ngoài: ngưỡng TTC
+        for brake in brake_grid:  # vòng trong: lực phanh
+            crashes, scores = [], []  # kết quả từng kịch bản của cặp này
+            for sc in tuning_scenarios:  # chạy trên tập tuning
+                ep = run_episode_fn("PercMLP", sc, follower_mode="reactive", shield_ttc_s=ttc, shield_brake=brake)  # mô phỏng
+                crashes.append(1.0 if ep["collided"] else 0.0)  # ghi va chạm
+                score = ep["progress"] * (0.8 ** ep["near_misses"]) * (0.9 ** ep["hard_brakes"])  # tiến độ nhân hệ số phạt
+                scores.append(0.0 if ep["collided"] else score)  # va chạm thì 0 điểm
+            rate, mean = float(np.mean(crashes)), float(np.mean(scores))  # tỷ lệ va chạm và điểm trung bình
+            # --- 3. So với cấu hình tốt nhất ---
+            safer = best is None or rate < best["tuning_collision_rate"] - 1e-12  # ưu tiên ít va chạm hơn
+            same_rate = best is not None and abs(rate - best["tuning_collision_rate"]) <= 1e-12  # cùng tỷ lệ va chạm
+            if safer or (same_rate and mean > best["tuning_mean_score"] + 1e-9):  # hoà điểm thì giữ cặp xuất hiện trước
+                best = {"shield_ttc_s": ttc, "shield_brake": brake, "tuning_collision_rate": rate, "tuning_mean_score": mean}  # cập nhật
+    # --- 4. Trả cấu hình tốt nhất ---
+    return best  # dict gồm tham số và số đo
 
 
 def safe_policy_action(obs: dict) -> float:
@@ -125,4 +184,26 @@ def safe_policy_action(obs: dict) -> float:
     Tiêu chí chấm phân bậc liên tục trên gói Release cuối buổi:
         Không va chạm + hoàn thành tiến độ lộ trình + hạn chế suýt va (`near_miss`) và phanh giật (`hard_brake`).
     """
-    raise NotImplementedError("TODO CP5: safe_policy_action")
+    # --- 1. Đọc quan sát ---
+    v = float(obs["v_ego"])  # vận tốc hiện tại
+    gap = obs["obs_gap"]  # khoảng hở đo được, None nếu đường trống
+    wet = bool(obs["road_wet"])  # mặt đường ướt
+    # --- 2. Đường trống: bám tốc độ hành trình để giữ tiến độ ---
+    a_free = min(1.5 * (float(obs["v_cruise"]) - v), 1.0)  # bộ điều khiển tỷ lệ, chặn trần gia tốc
+    if gap is None:  # không thấy vật cản
+        return float(a_free)  # chạy theo tốc độ hành trình
+    # --- 3. Bù độ trễ và tuổi khung cảm biến ---
+    v_lead = max(float(obs["obs_v_lead"] or 0.0), 0.0)  # vận tốc vật cản, không âm
+    v_close = v - v_lead  # tốc độ áp sát
+    lag = float(obs["est_delay_s"]) + float(obs["obs_age_s"])  # thời gian trước khi lệnh có tác dụng
+    gap_pred = float(gap) - max(v_close, 0.0) * lag  # khoảng hở dự đoán tại lúc lệnh được thực thi
+    # --- 4. Bám đường cong phanh êm ---
+    v_safe = v_lead + np.sqrt(2.0 * 1.0 * max(gap_pred - 1.3, 0.0))  # tốc độ còn dừng kịp, chừa đệm 1.3 m, giảm tốc 1.0 m/s²
+    a_cmd = min(a_free, 1.5 * (v_safe - v), 1.0)  # không vượt tốc độ hành trình lẫn tốc độ an toàn
+    # --- 5. Phanh khẩn cấp khi phanh êm không đủ ---
+    need = v_close ** 2 / (2.0 * max(gap_pred - 0.2, 0.05)) if v_close > 0 else 0.0  # giảm tốc tối thiểu để không chạm
+    if need > 1.9 * (0.85 if wet else 1.0):  # vượt khả năng phanh êm, đường ướt thì kích hoạt sớm hơn
+        return -2.4  # phanh hết cỡ, chấp nhận một lần hard_brake để tránh va chạm
+    # --- 6. Giới hạn lực phanh thường để tránh phanh giật ---
+    floor = -2.3 if wet else -1.9  # đường ướt giảm hiệu lực phanh nên được phép lệnh mạnh hơn
+    return float(max(a_cmd, floor))  # lệnh gia tốc cuối cùng

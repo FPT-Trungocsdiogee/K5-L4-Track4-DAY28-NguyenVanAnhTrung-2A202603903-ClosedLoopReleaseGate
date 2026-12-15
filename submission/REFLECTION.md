@@ -2,8 +2,8 @@
 
 ## 1. Khai báo sử dụng công cụ AI
 
-- Công cụ đã dùng (ghi `Không sử dụng` nếu tự làm hoàn toàn): _(điền)_
-- Mục đích sử dụng: _(điền)_
+- Công cụ đã dùng (ghi `Không sử dụng` nếu tự làm hoàn toàn): Claude Code
+- Mục đích sử dụng: Gợi ý code và tổng hợp số liệu cho báo cáo
 
 ## 2. Kiểm chứng độc lập
 
